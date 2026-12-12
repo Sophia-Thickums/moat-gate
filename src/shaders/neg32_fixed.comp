@@ -1,0 +1,20 @@
+#version 450
+// neg32_fixed.comp — the same measurement with the fault removed.
+//
+// neg32 reads only ballot.x and is therefore wrong on any wave wider than 32.
+// This kernel counts every word of the ballot, which is what a correct port
+// does. It exists so the gate can be made to fail on purpose: with this shader
+// in place of the negative control, the gate MUST report an unexpected result,
+// because a control that cannot fail is not a control.
+#extension GL_KHR_shader_subgroup_ballot : require
+
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 0) writeonly buffer Out { uint v; } ob;
+
+void main() {
+    uvec4 ballot = subgroupBallot(gl_SubgroupInvocationID < 40u);
+    if (gl_GlobalInvocationID.x == 0u) {
+        ob.v = uint(bitCount(ballot.x) + bitCount(ballot.y) + bitCount(ballot.z) + bitCount(ballot.w));
+    }
+}

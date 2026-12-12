@@ -1,0 +1,39 @@
+// wave_probe.comp — the wavefront assumption probe.
+// MOAT's most expensive bug class: CUDA code that silently hardcodes a 32-lane warp.
+// This kernel measures what the card actually does, so a port's assumption can be
+// checked against the hardware instead of assumed.
+//
+// Output buffer layout (u32):
+//   [0] gl_SubgroupSize
+//   [1] gl_SubgroupInvocationID of this invocation
+//   [2] ballot bit count for (invocationID < 40)   -> 32 on a 32-lane wave, 40 on 64-lane
+//   [3] ballot .x popcount                          -> 32 on 32-lane wave, 32 on 64-lane wave
+//   [4] ballot .y popcount                          ->  0 on 32-lane wave, 8 on 64-lane wave
+//   [5] subgroupAdd(1)                              -> full wave size, whatever it is
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 0) buffer Out {
+    uint v[6];
+} out_buf;
+
+void main() {
+    uint id = gl_SubgroupInvocationID;
+    uvec4 ballot = subgroupBallot(id < 40u);
+    uint sum = subgroupAdd(1u);
+
+    if (id == 0u) {
+        out_buf.v[0] = gl_SubgroupSize;
+        out_buf.v[3] = uint(bitCount(ballot.x));
+        out_buf.v[4] = uint(bitCount(ballot.y));
+    }
+    if (gl_GlobalInvocationID.x == 0u) {
+        out_buf.v[1] = id;
+        out_buf.v[2] = uint(subgroupBallotBitCount(ballot));
+        out_buf.v[5] = sum;
+    }
+}

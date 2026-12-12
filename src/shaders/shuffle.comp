@@ -1,0 +1,33 @@
+#version 450
+// shuffle.comp — the real-kernel gate: a warp-level shuffle reduction, the
+// pattern MOAT's references name as the most common CUDA-to-AMD port fault
+// (CUDA's __shfl_xor_sync(0xffffffff, ...) assumes 32 lanes).
+//
+// One workgroup of 256 floats. Each subgroup reduces with shuffle-xor across
+// gl_SubgroupSize (queried, never assumed), lane 0 writes the subgroup total,
+// and the CPU reference sums the subgroup totals it expects to exist.
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer In { float v[]; } ib;
+layout(std430, binding = 1) writeonly buffer Out { float o[]; } ob;
+
+layout(push_constant) uniform P { uint n; } pc;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    float x = (i < pc.n) ? ib.v[i] : 0.0;
+
+    // Shuffle-xor reduction across whatever the subgroup actually is.
+    for (uint off = gl_SubgroupSize >> 1u; off > 0u; off >>= 1u) {
+        x += subgroupShuffleXor(x, off);
+    }
+
+    // gl_SubgroupID: which subgroup inside the workgroup.
+    if (gl_SubgroupInvocationID == 0u) {
+        ob.o[gl_SubgroupID] = x;
+    }
+}

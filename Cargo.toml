@@ -1,0 +1,10 @@
+[package]
+name = "moat_gate"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+ash = { version = "0.38", default-features = false, features = ["loaded", "std"] }
+
+[profile.release]
+opt-level = 2

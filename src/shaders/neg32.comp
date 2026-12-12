@@ -1,0 +1,23 @@
+#version 450
+// neg32.comp — the negative control, on purpose.
+//
+// This is the bug AMD's MOAT found in real CUDA code: a 32-lane assumption
+// written down as fact. It reads only .x of the ballot, which covers lanes
+// 0..31 and silently drops every lane above 31.
+//
+// It MUST pass when the wave is 32 wide and MUST fail when the wave is wider.
+// A gate that cannot be made to fail is not a gate, so this kernel's failure is
+// the gate's proof.
+#extension GL_KHR_shader_subgroup_ballot : require
+
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 0) writeonly buffer Out { uint v; } ob;
+
+void main() {
+    uvec4 ballot = subgroupBallot(gl_SubgroupInvocationID < 40u);
+    if (gl_GlobalInvocationID.x == 0u) {
+        // The fault: 32 lanes assumed, so only the first word is read.
+        ob.v = uint(bitCount(ballot.x));
+    }
+}

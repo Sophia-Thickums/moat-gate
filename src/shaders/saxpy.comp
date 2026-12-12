@@ -1,0 +1,17 @@
+#version 450
+// saxpy.comp — the correctness gate: a plain compute kernel whose result is
+// checked against the CPU. Passing this means the card actually computed, not
+// merely compiled.
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer X { float x[]; } xb;
+layout(std430, binding = 1) readonly buffer Y { float y[]; } yb;
+layout(std430, binding = 2) writeonly buffer Out { float outv[]; } ob;
+
+layout(push_constant) uniform P { float a; uint n; } pc;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i < pc.n) ob.outv[i] = pc.a * xb.x[i] + yb.y[i];
+}

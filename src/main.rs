@@ -142,6 +142,17 @@ unsafe fn run(
     // A gate that can pass vacuously is not a gate. Too few devices, or a
     // narrower set of widths than the run is required to cover, fails here.
     let mut vacuity: Vec<String> = Vec::new();
+    // Vulkan requires subgroupSize to be a power of two, and the reduction
+    // loops depend on it. Checked rather than trusted: a device that violates
+    // the spec should fail loudly, not compute a wrong answer quietly.
+    for c in &caps {
+        if !c.default_wave.is_power_of_two() {
+            vacuity.push(format!(
+                "{} reports subgroupSize {} — not a power of two, which Vulkan requires",
+                c.name, c.default_wave
+            ));
+        }
+    }
     if caps.len() < min_devices {
         vacuity.push(format!(
             "only {} Vulkan device(s) enumerated; at least {min_devices} required",

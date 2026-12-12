@@ -155,6 +155,18 @@ subgroup partials through shared memory sized to the workgroup (256 slots —
 Vulkan permits `minSubgroupSize` down to 1, so anything smaller is an
 out-of-bounds write on a legal device).
 
+Two claims were checked against the specification rather than accepted:
+
+- a reviewer (a local model) argued the XOR loop breaks on non-power-of-two
+  subgroup sizes. Vulkan requires `subgroupSize`, `minSubgroupSize` and
+  `maxSubgroupSize` to be powers of two, so the objection does not hold — but
+  the gate now checks the reported size is a power of two and fails loudly if a
+  driver ever violates it, rather than computing quietly on a bad assumption.
+- the same review flagged the `tid < ncols` guard as leaving lanes out of the
+  reduction. With `ncols == 256 == local_size_x` every lane participates; lanes
+  beyond `ncols` contribute -FLT_MAX to the max and 0 to the sum, which is what
+  makes the scoped case correct.
+
 Test: 64 rows × 256 columns of deterministic values spread across magnitudes, so
 a missing max subtraction overflows and a wrong reduction is visibly wrong.
 Rust CPU reference; tolerance 1e-5 on elements and row sums.

@@ -915,11 +915,19 @@ unsafe fn run_softmax(ctx: &Ctx, width: u32) -> Result<(f32, String), BoxErr> {
 
     // Deterministic input: a spread of magnitudes that makes a missing max
     // subtraction overflow and a wrong reduction visibly wrong.
+    // Silo's objection to the first version of this input, and she was right:
+    // every row had the same spread (24.0) and only 832 distinct values, so an
+    // implementation that simply deleted the row-max step would still produce a
+    // sensible softmax — the test did not test what it claimed. The input now
+    // varies the spread per row and deliberately includes rows whose values
+    // exceed exp's f32 range, so a missing max subtraction overflows to inf.
     let mut x = vec![0f32; (SM_ROWS * SM_COLS) as usize];
     for r in 0..SM_ROWS as usize {
+        let base = ((r as i32 * 37) % 200 - 100) as f32; // -100 .. 99
+        let spread = 20.0 + ((r * 53) % 260) as f32; // 20 .. 279
         for c in 0..SM_COLS as usize {
-            let t = (r * 131 + c * 17) % 97;
-            x[r * SM_COLS as usize + c] = (t as f32) * 0.25 - 7.0 + (r as f32) * 0.03125;
+            let t = ((r * 131 + c * 17) % 97) as f32 / 96.0; // 0..1, unique-ish per cell
+            x[r * SM_COLS as usize + c] = base + t * spread;
         }
     }
     write_f32(ctx.device, mi, &x);
@@ -987,9 +995,38 @@ unsafe fn run_softmax(ctx: &Ctx, width: u32) -> Result<(f32, String), BoxErr> {
         let _ = std::fs::write(format!("{dir}/softmax_in.f32"), to_bytes(&x));
         let _ = std::fs::write(format!("{dir}/softmax_out.f32"), to_bytes(&got));
     }
+    // Is this input actually sensitive to the row-max step? Compute the same
+    // reference without the max subtraction. If that also lands within tolerance,
+    // the test cannot distinguish a correct port from one that dropped the step,
+    // and the row must fail whatever the GPU said.
+    let mut maxless_diff = 0f32;
+    let mut maxless_nonfinite = false;
+    for r in 0..SM_ROWS as usize {
+        let base = r * SM_COLS as usize;
+        let mut sum = 0f32;
+        let mut e = vec![0f32; SM_COLS as usize];
+        for c in 0..SM_COLS as usize {
+            e[c] = x[base + c].exp();
+            sum += e[c];
+        }
+        for c in 0..SM_COLS as usize {
+            let d = e[c] / sum - want[base + c];
+            // NaN comparisons are false and f32::max silently picks the other
+            // operand, so non-finite results are tracked explicitly.
+            if !d.is_finite() {
+                maxless_nonfinite = true;
+            } else {
+                maxless_diff = maxless_diff.max(d.abs());
+            }
+        }
+    }
+    let sensitive = maxless_nonfinite || maxless_diff > 1e-3;
     let detail = format!(
-        "{SM_ROWS} rows x {SM_COLS} cols, max err {err:.3e}, worst row-sum error {worst_row_sum_err:.3e}"
+        "{SM_ROWS} rows x {SM_COLS} cols, max err {err:.3e}, row-sum {worst_row_sum_err:.3e}, max-step sensitivity {}{}",
+        if maxless_nonfinite { "non-finite (overflow without the max step)".to_string() } else { format!("{maxless_diff:.3e}") },
+        if sensitive { "" } else { " — TEST NOT SENSITIVE" }
     );
+    let err = if sensitive { err } else { f32::INFINITY };
 
     ctx.device.destroy_pipeline(pipe, None);
     ctx.device.destroy_pipeline_layout(pl, None);

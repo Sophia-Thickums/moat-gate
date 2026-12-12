@@ -167,9 +167,18 @@ Two claims were checked against the specification rather than accepted:
   beyond `ncols` contribute -FLT_MAX to the max and 0 to the sum, which is what
   makes the scoped case correct.
 
-Test: 64 rows × 256 columns of deterministic values spread across magnitudes, so
-a missing max subtraction overflows and a wrong reduction is visibly wrong.
-Rust CPU reference; tolerance 1e-5 on elements and row sums.
+Test: 64 rows × 256 columns, with the spread varied per row (20 … 279) and row
+bases across −100 … 99, chosen so that an implementation which deletes the
+row-max step overflows to non-finite. The harness proves that sensitivity rather
+than asserting it: it also computes the reference **without** the max step and
+fails the row if that lands within tolerance — "the test cannot distinguish a
+correct port from a broken one" is itself a failure. Rust CPU reference;
+tolerance 1e-5 on elements and row sums.
+
+This test was wrong in its first version and Silo caught it: every row had the
+same spread (24.0) and only 832 distinct values, so a max-less implementation
+would still have produced a sensible softmax and passed. Fixed by her
+objection.
 
 | machine | cards | max element error | worst row-sum error |
 |---|---|---|---|

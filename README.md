@@ -141,6 +141,22 @@ src/shaders/*.comp     GLSL compute shaders (the kernels under test)
 src/*.spv              compiled SPIR-V, embedded with include_bytes!
 ```
 
+## Where this fits MOAT's own model
+
+MOAT does not enumerate hardware: a platform is `<os>-<gfx>` derived from what the
+host reports, and `config/arches.toml` maps families to widths —
+`wave64 = ["gfx8","gfx9"]`, `wave32 = ["gfx10","gfx11","gfx12"]`. A gfx900 card is
+therefore nominally a wave64 platform already. **It cannot serve as one**, because
+current ROCm ships no gfx900 kernels, so the card cannot run the HIP build the gate
+requires; in practice the wave64 gate is satisfied by CDNA hardware only, and every
+gfx8/gfx9 consumer and workstation card — plus gfx6/7 parts like Tahiti — contributes
+no validated evidence.
+
+This harness is shader-level evidence from exactly those cards. It is not a
+substitute for the wave64 gate and not proof that a HIP port builds; it is proof of
+what the wavefront actually does, measured per card and per width, on hardware that
+cannot run the HIP validator.
+
 ## What this does not cover
 
 The `--list` output names every reference file in AMD's `moat-cuda-to-rocm`

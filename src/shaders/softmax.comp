@@ -1,0 +1,88 @@
+#version 450
+// softmax.comp — a real port, not a probe.
+//
+// Source: the warp-reduction core of ggml's `soft_max_f32`
+// (llama.cpp, ggml/src/ggml-cuda/softmax.cu, MIT). The original computes a row
+// max and row sum with block_reduce over CUDA's 32-lane warps, with mask, ALiBi
+// slope and sinks. This port keeps the part that carries the wavefront risk —
+// the two reductions and the exp/divide — and drops the rest, deliberately:
+//   scoped OUT: mask, slope, sinks, multiple rows per block, half inputs.
+//   scoped IN : one row per workgroup, ncols == 256 == workgroup size,
+//               row max -> exp -> row sum -> divide.
+//
+// The reduction walks gl_SubgroupSize (queried at runtime), then combines the
+// subgroup partials through shared memory. Nothing here assumes 32 lanes; the
+// hardcoded-32 variant of exactly this shape is what the gate's neg32 control
+// fails, on any card wider than 32.
+
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer In  { float x[];  } ib;
+layout(std430, binding = 1) writeonly buffer Out { float y[]; } ob;
+
+layout(push_constant) uniform P { uint ncols; uint nrows; } pc;
+
+// Sized to the workgroup, not to an assumed narrowest wave: Vulkan allows
+// minSubgroupSize down to 1, and a 64-slot array would write out of bounds at
+// widths 1 or 2. 256 slots cover every legal case for this workgroup size.
+shared float partial_max[256];
+shared float partial_sum[256];
+
+shared float row_max;
+shared float row_sum;
+
+// Shuffle-xor max over the subgroup, width taken from the hardware.
+float subgroup_max(float v) {
+    for (uint off = gl_SubgroupSize >> 1u; off > 0u; off >>= 1u) {
+        v = max(v, subgroupShuffleXor(v, off));
+    }
+    return v;
+}
+
+float subgroup_sum(float v) {
+    for (uint off = gl_SubgroupSize >> 1u; off > 0u; off >>= 1u) {
+        v += subgroupShuffleXor(v, off);
+    }
+    return v;
+}
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    uint ncols = pc.ncols;
+
+    float v = (tid < ncols) ? ib.x[row * ncols + tid] : -3.402823466e+38;
+
+    // 1. row max
+    float m = subgroup_max(v);
+    if (gl_SubgroupInvocationID == 0u) partial_max[gl_SubgroupID] = m;
+    barrier();
+    if (tid == 0u) {
+        float mm = partial_max[0];
+        for (uint s = 1u; s < gl_NumSubgroups; ++s) mm = max(mm, partial_max[s]);
+        row_max = mm;
+    }
+    barrier();
+
+    // 2. exp
+    float e = (tid < ncols) ? exp(v - row_max) : 0.0;
+
+    // 3. row sum
+    float s = subgroup_sum(e);
+    if (gl_SubgroupInvocationID == 0u) partial_sum[gl_SubgroupID] = s;
+    barrier();
+    if (tid == 0u) {
+        float ss = partial_sum[0];
+        for (uint q = 1u; q < gl_NumSubgroups; ++q) ss += partial_sum[q];
+        row_sum = ss;
+    }
+    barrier();
+
+    // 4. divide
+    if (tid < ncols) {
+        ob.y[row * ncols + tid] = e / row_sum;
+    }
+}

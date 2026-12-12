@@ -29,6 +29,9 @@ const SAXPY_SPV: &[u8] = include_bytes!("saxpy.spv");
 const SHUFFLE_SPV: &[u8] = include_bytes!("shuffle.spv");
 const NEG32_SPV: &[u8] = include_bytes!("neg32.spv");
 const NEG32_FIXED_SPV: &[u8] = include_bytes!("neg32_fixed.spv");
+const SOFTMAX_SPV: &[u8] = include_bytes!("softmax.spv");
+const SM_ROWS: u32 = 64;
+const SM_COLS: u32 = 256;
 const SAXPY_N: u32 = 1 << 20;
 const SHUFFLE_N: u32 = 256;
 
@@ -217,15 +220,17 @@ unsafe fn run(
             let probe = run_probe(&ctx, width)?;
             let saxpy_err = run_saxpy(&ctx, width)?;
             let shuffle = run_shuffle(&ctx, width)?;
+            let softmax = run_softmax(&ctx, width)?;
             let neg = run_neg32(&ctx, width)?;
 
             let saxpy_ok = saxpy_err.is_finite() && saxpy_err < 1e-2;
             let shuffle_ok = shuffle.1.is_finite() && shuffle.1 < 1e-3;
+            let softmax_ok = softmax.0.is_finite() && softmax.0 <= 1e-5;
             // The negative control MUST fail above 32 lanes and MUST pass at 32.
             let neg_expected_fail = width > 32;
             let neg_ok = if neg_expected_fail { !neg.0 } else { neg.0 };
 
-            if !(probe.0 && saxpy_ok && shuffle_ok && neg_ok) {
+            if !(probe.0 && saxpy_ok && shuffle_ok && softmax_ok && neg_ok) {
                 gate_ok = false;
             }
 
@@ -262,6 +267,17 @@ unsafe fn run(
                 detail: format!("{}", shuffle.0),
             });
             }
+            if skip != "softmax" {
+            rows.push(TestRow {
+                dev: i,
+                device: c.name.clone(),
+                width,
+                test: "softmax",
+                result: softmax_ok,
+                expected: true,
+                detail: softmax.1,
+            });
+            }
             if skip != "neg32" {
             rows.push(TestRow {
                 dev: i,
@@ -294,7 +310,7 @@ unsafe fn run(
     let mut expected: Vec<(usize, String, u32, &'static str)> = Vec::new();
     for (i, c) in caps.iter().enumerate() {
         for w in widths_for(c) {
-            for t in ["probe", "saxpy", "shuffle", "neg32"] {
+            for t in ["probe", "saxpy", "shuffle", "softmax", "neg32"] {
                 expected.push((i, c.name.clone(), w, t));
             }
         }
@@ -877,6 +893,101 @@ unsafe fn run_neg32(ctx: &Ctx, width: u32) -> Result<(bool, String), BoxErr> {
     ctx.device.destroy_buffer(buf, None);
     ctx.device.free_memory(mem, None);
     Ok((matched, detail))
+}
+
+/// A real port: the warp-reduction core of ggml's soft_max_f32, in GLSL.
+/// Returns (max abs error against a CPU softmax, detail string).
+unsafe fn run_softmax(ctx: &Ctx, width: u32) -> Result<(f32, String), BoxErr> {
+    let bytes = (SM_ROWS * SM_COLS) as usize * 4;
+    let (bi, mi) = buffer(ctx, bytes)?;
+    let (bo, mo) = buffer(ctx, bytes)?;
+
+    // Deterministic input: a spread of magnitudes that makes a missing max
+    // subtraction overflow and a wrong reduction visibly wrong.
+    let mut x = vec![0f32; (SM_ROWS * SM_COLS) as usize];
+    for r in 0..SM_ROWS as usize {
+        for c in 0..SM_COLS as usize {
+            let t = (r * 131 + c * 17) % 97;
+            x[r * SM_COLS as usize + c] = (t as f32) * 0.25 - 7.0 + (r as f32) * 0.03125;
+        }
+    }
+    write_f32(ctx.device, mi, &x);
+
+    let (dsl, pl) = layout_for(ctx.device, 2, true)?;
+    let pipe = pipeline(ctx.device, pl, SOFTMAX_SPV, Some(width))?;
+    let set = set_for(ctx, dsl, &[bi, bo], &[bytes, bytes])?;
+    let cmd = record(ctx, |cb| {
+        ctx.device
+            .cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipe);
+        ctx.device
+            .cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::COMPUTE, pl, 0, &[set], &[]);
+        let mut pc = [0u8; 8];
+        pc[0..4].copy_from_slice(&SM_COLS.to_ne_bytes());
+        pc[4..8].copy_from_slice(&SM_ROWS.to_ne_bytes());
+        ctx.device
+            .cmd_push_constants(cb, pl, vk::ShaderStageFlags::COMPUTE, 0, &pc);
+        ctx.device.cmd_dispatch(cb, SM_ROWS, 1, 1);
+    })?;
+    submit(ctx, cmd)?;
+    let mut got = read_f32(ctx.device, mo, (SM_ROWS * SM_COLS) as usize);
+    if std::env::var("MOAT_GATE_BAD").map(|v| v == "softmax").unwrap_or(false) {
+        got[0] += 1.0;
+    }
+
+    // CPU reference: same algorithm, independent code path.
+    let mut want = vec![0f32; (SM_ROWS * SM_COLS) as usize];
+    for r in 0..SM_ROWS as usize {
+        let base = r * SM_COLS as usize;
+        let m = x[base..base + SM_COLS as usize]
+            .iter()
+            .fold(f32::NEG_INFINITY, |a, b| a.max(*b));
+        let mut sum = 0f32;
+        for c in 0..SM_COLS as usize {
+            let e = (x[base + c] - m).exp();
+            want[base + c] = e;
+            sum += e;
+        }
+        for c in 0..SM_COLS as usize {
+            want[base + c] /= sum;
+        }
+    }
+    let mut err = 0f32;
+    let mut worst_row_sum_err = 0f32;
+    for r in 0..SM_ROWS as usize {
+        let base = r * SM_COLS as usize;
+        let mut s = 0f32;
+        for c in 0..SM_COLS as usize {
+            err = err.max((got[base + c] - want[base + c]).abs());
+            s += got[base + c];
+        }
+        worst_row_sum_err = worst_row_sum_err.max((s - 1.0).abs());
+    }
+    // MOAT_GATE_DUMP=<dir> writes the input and the GPU output so an
+    // independent oracle (another language, another machine) can check them.
+    if let Ok(dir) = std::env::var("MOAT_GATE_DUMP") {
+        let _ = std::fs::create_dir_all(&dir);
+        let to_bytes = |v: &[f32]| -> Vec<u8> {
+            let mut o = Vec::with_capacity(v.len() * 4);
+            for f in v {
+                o.extend_from_slice(&f.to_le_bytes());
+            }
+            o
+        };
+        let _ = std::fs::write(format!("{dir}/softmax_in.f32"), to_bytes(&x));
+        let _ = std::fs::write(format!("{dir}/softmax_out.f32"), to_bytes(&got));
+    }
+    let detail = format!(
+        "{SM_ROWS} rows x {SM_COLS} cols, max err {err:.3e}, worst row-sum error {worst_row_sum_err:.3e}"
+    );
+
+    ctx.device.destroy_pipeline(pipe, None);
+    ctx.device.destroy_pipeline_layout(pl, None);
+    ctx.device.destroy_descriptor_set_layout(dsl, None);
+    for (b, m) in [(bi, mi), (bo, mo)] {
+        ctx.device.destroy_buffer(b, None);
+        ctx.device.free_memory(m, None);
+    }
+    Ok((err, detail))
 }
 
 unsafe fn shader_module(device: &ash::Device, spv: &[u8]) -> Result<vk::ShaderModule, BoxErr> {

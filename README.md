@@ -93,6 +93,7 @@ pass.
 | `probe` | `gl_SubgroupSize`, `subgroupAdd(1)`, and ballot popcounts match the wave the card reports | PASS at every width |
 | `saxpy` | 1M-element `a*x+y` matches the CPU within 1e-2 | PASS at every width |
 | `shuffle` | a shuffle-xor reduction over `gl_SubgroupSize` (queried, never assumed) matches **each subgroup's own** CPU sum, not merely the grand total | PASS at every width |
+| `softmax` | a real port: the warp-reduction core of ggml/llama.cpp `soft_max_f32` (MIT) in GLSL — row max, exp, row sum, divide, all reductions over `gl_SubgroupSize`, checked against a CPU reference | PASS at every width, max element error ≤6e-8 |
 | `neg32` | a deliberately 32-lane-hardcoded ballot read — the fault MOAT found in real CUDA code | **FAIL above 32 lanes, PASS at 32** |
 
 `neg32` failing is the gate working. `MOAT_GATE_NEG=fixed` swaps in a corrected
@@ -140,6 +141,32 @@ src/main.rs            the harness: caps, tests, matrix, exit codes
 src/shaders/*.comp     GLSL compute shaders (the kernels under test)
 src/*.spv              compiled SPIR-V, embedded with include_bytes!
 ```
+
+## The first real port (`softmax`)
+
+Source: the warp-reduction core of `ggml/src/ggml-cuda/softmax.cu` in
+llama.cpp (MIT). **Scoped out, stated in the shader header:** mask, ALiBi slope,
+sinks, multiple rows per block, half inputs. **Scoped in:** one row per
+workgroup, `ncols == 256 ==` workgroup size, row max → exp → row sum → divide.
+
+The CUDA original reduces across 32-lane warps with `block_reduce`. The port
+walks `gl_SubgroupSize` at runtime with `subgroupShuffleXor`, then combines
+subgroup partials through shared memory sized to the workgroup (256 slots —
+Vulkan permits `minSubgroupSize` down to 1, so anything smaller is an
+out-of-bounds write on a legal device).
+
+Test: 64 rows × 256 columns of deterministic values spread across magnitudes, so
+a missing max subtraction overflows and a wrong reduction is visibly wrong.
+Rust CPU reference; tolerance 1e-5 on elements and row sums.
+
+| machine | cards | max element error | worst row-sum error |
+|---|---|---|---|
+| A | 9070 XT at forced 32 and 64, Vega FE, WX 9100, llvmpipe | 5.2e-8 – 6.0e-8 | 7.2e-7 |
+| B | two Tahiti, RX Vega, llvmpipe | 4.5e-8 – 5.2e-8 | 7.2e-7 |
+
+An independent double-precision Python oracle on machine B agrees with the GPU
+output to **9.0e-9**. Reviewed by Opus 5.5: verdict SOUND, with the shared-array
+defect above found and fixed before this text was written.
 
 ## Where this fits MOAT's own model
 

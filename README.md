@@ -1,12 +1,25 @@
 # moat_gate
 
-The wavefront gate AMD's MOAT does not run.
+A shader-level wavefront gate for the cards AMD's MOAT pipeline cannot validate.
 
 AMD's [MOAT](https://github.com/AMD-Ecosystem/moat) pipeline validates CUDA→HIP
-ports on MI200/300/350 (wave64) and RX 7000/9000 + MI450 (wave32). **gfx900 —
-Vega, the MI25, the WX 9100 — is in no gate.** Current ROCm releases ship no
-gfx900 kernels, so this harness takes the other road: Vulkan compute, written in
-Rust, one static binary. The same SPIR-V runs on gfx900 and RDNA4 unchanged.
+ports on MI200/300/350 (wave64) and RX 7000/9000 + MI450 (wave32). The gate
+model itself is broader than the hardware it runs on: `config/arches.toml` maps
+`wave64 = ["gfx8", "gfx9"]`, so gfx900 — Vega, the MI25, the WX 9100 — is a
+wave64 platform on paper. But current ROCm releases ship no gfx900 kernels, so
+a Vega card cannot *serve* as a wave64 validator for a HIP port at all: the
+wave64 gate is, in practice, satisfied by CDNA hardware only.
+
+This harness takes the other road: Vulkan compute, written in Rust, one static
+binary. The same SPIR-V runs on gfx900 and RDNA4 unchanged, and what it gives
+is shader-level wavefront evidence from cards that cannot run the HIP validator
+— not a replacement for the wave64 gate, and not evidence that a HIP port
+builds.
+
+*Correction to the first version of this README (2026-12-12, recorded in
+AMD-Ecosystem/moat#78): it said gfx900 "is in no gate". The gate model does
+include gfx8/gfx9 as wave64 platforms; the real gap is that those cards cannot
+run the HIP validator.*
 
 The rule is AMD's own, taken from the top of their repo: **a compile is not
 evidence.** Nothing here is reported as passing without a value compared against
